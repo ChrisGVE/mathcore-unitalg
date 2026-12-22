@@ -25,9 +25,9 @@ log, ln, exp`).
 For general symbolic mathematics over full Expression trees, use
 [thales](https://github.com/ChrisGVE/thales).
 
-## Relationship to the workspace
+## Relationship to thales
 
-Subordinate member of the thales workspace. Called by:
+Independent member of the thales family of libraries. Called by:
 
 - **mathlex** at Expression+ assembly time to validate unit annotations,
   emit conversion substitutions, and compute the factored output unit.
@@ -61,8 +61,7 @@ values.
 
 **Pre-specification.** The authoritative spec (UA-1…UA-N) is being drafted
 and will land as `SPECIFICATION.md` once `mathcore-units` freezes its
-own spec. Consumers should track this repo or the thales workspace for
-release readiness.
+own spec. Consumers should track this repo for release readiness.
 
 ## Install
 
