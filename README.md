@@ -59,9 +59,11 @@ values.
 
 ## Status
 
-**Pre-specification.** The authoritative spec (UA-1…UA-N) is being drafted
-and will land as `SPECIFICATION.md` once `mathcore-units` freezes its
-own spec. Consumers should track this repo for release readiness.
+**Specification drafted, not implemented.** `SPECIFICATION.md` (draft 1,
+requirements UA-1 to UA-26) is awaiting review, and the crate contains no
+functionality yet. Implementation waits for that review and for a decision
+on the type used for symbolic conversion values
+([issue 2](https://github.com/ChrisGVE/mathcore-unitalg/issues/2)).
 
 ## Install
 
