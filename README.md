@@ -41,13 +41,13 @@ Subordinate member of the thales workspace. Called by:
 Never calls thales. Never depends on `Arc<Expr>`. Always operates on
 `UnitExpression`. This type lives outside Arc<Expr>'s computational
 domain — it rides as an annotation, updated step-by-step by thales
-calls into unitalg.
+calls into mathcore-unitalg.
 
 ## Conversion model
 
 Conversions are emitted as symbolic substitutions into the main
 Expression, never as numerical evaluation. Example: when `1 m + 1 ft`
-is seen, unitalg emits the substitution `1 ft ↦ 0.3048 m` and the
+is seen, mathcore-unitalg emits the substitution `1 ft ↦ 0.3048 m` and the
 Expression tree is rewritten accordingly. The constant `0.3048` stays
 symbolic so downstream consumers (thales, mathlex-eval) can recognize
 its origin.

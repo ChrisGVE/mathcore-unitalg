@@ -1,11 +1,11 @@
 [package]
-name = "unitalg"
+name = "mathcore-unitalg"
 version = "0.1.0"
 description = "Unit algebra engine: arithmetic, expansion, factoring, conversion, and dimension checking over mathcore-units UnitExpression values"
 readme = "README.md"
-repository = "https://github.com/ChrisGVE/unitalg"
-documentation = "https://docs.rs/unitalg"
-homepage = "https://github.com/ChrisGVE/unitalg"
+repository = "https://github.com/ChrisGVE/mathcore-unitalg"
+documentation = "https://docs.rs/mathcore-unitalg"
+homepage = "https://github.com/ChrisGVE/mathcore-unitalg"
 keywords = ["units", "dimensional-analysis", "conversion", "algebra", "physics"]
 categories = ["mathematics", "science", "no-std"]
 authors.workspace = true
