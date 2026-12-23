@@ -59,11 +59,12 @@ values.
 
 ## Status
 
-**Specification drafted, not implemented.** `SPECIFICATION.md` (draft 1,
+**Specification drafted, not implemented.** `SPECIFICATION.md` (draft 2,
 requirements UA-1 to UA-26) is awaiting review, and the crate contains no
-functionality yet. Implementation waits for that review and for a decision
-on the type used for symbolic conversion values
-([issue 2](https://github.com/ChrisGVE/mathcore-unitalg/issues/2)).
+functionality yet. Implementation waits for that review and for two sets of
+decisions: the type used for symbolic conversion values
+([issue 2](https://github.com/ChrisGVE/mathcore-unitalg/issues/2)) and seven
+smaller points ([issue 5](https://github.com/ChrisGVE/mathcore-unitalg/issues/5)).
 
 ## Install
 

@@ -1,20 +1,22 @@
 # mathcore-unitalg — Specification
 
-**Version:** draft-1 (2026-04-22)
+**Version:** draft-2 (2026-12-23)
 **Status:** draft, pre-freeze
 **Target release:** v0.1.0
 **Crate kind:** algebra engine (operations on `mathcore_units` types; no catalog data, no Arc<Expr>)
 
 This document specifies the authoritative contract for `mathcore-unitalg`. It
-depends on `mathcore-units` (spec version draft-1, amended 2026-04-22)
+depends on `mathcore-units` (specification version 1, frozen 2026-12-22)
 and must be read alongside that document. All section cross-references
 of the form `§ N.M of mathcore-units` refer to the mathcore-units
-specification at that version. The amendment updated § 2.6
-(`Conversion::Logarithmic` — `LogBase` enum, `reference: Option<UnitId>`,
-`reference_scale: Rational`), § 4 (ConstantSpec unit-field contract;
-AU/LightYear/Parsec dual appearance documented), § 5.6 (logarithmic
-catalog table rewritten with new shape), and § 6.2 (alias table now
-includes `yr`, `min`, `hr`, `day`).
+specification at that version.
+
+Two sets of questions are open. The type of symbolic conversion values,
+written `Expression` below, is
+[issue 2](https://github.com/ChrisGVE/mathcore-unitalg/issues/2). Seven
+smaller points are
+[issue 5](https://github.com/ChrisGVE/mathcore-unitalg/issues/5); the text
+refers to them where they apply.
 
 Once accepted, the public API shapes, error enum variants, and
 algorithmic invariants described here are frozen for the v0.x series.
@@ -93,12 +95,13 @@ pub struct AdditiveResult {
 }
 ```
 
-**Affine note:** for temperatures, conversion between Celsius,
-Fahrenheit, and Rankine involves both a scale factor and an additive
-offset. When one or both operands carry an affine-conversion unit
-(DegreeCelsius, DegreeFahrenheit, DegreeRankine), the offset fields are
-nonzero symbolic values. The unified unit is the target unit selected by
-`choose_system`. Downstream consumers must apply
+**Affine note:** converting a temperature to or from degrees Celsius or
+Fahrenheit involves both a scale factor and an additive offset. When an
+operand is an affine-conversion unit standing alone (DegreeCelsius,
+DegreeFahrenheit; § 4.1), its offset field can be a nonzero symbolic value.
+Kelvin and DegreeRankine are linear: both start at absolute zero. The
+unified unit is the target unit selected by `choose_system`. Downstream
+consumers must apply
 `value_new = factor * value_old + offset` for each operand before
 combining.
 
@@ -125,6 +128,9 @@ pub enum DimError {
     },
     /// System selection failed; no system covers all operands.
     SystemSelectionFailed(SysError),
+    /// The root of the scale is not a rational number times a whole power
+    /// of π, so `Scale` cannot hold it (e.g., the square root of an acre).
+    InexactRoot { num: i32, den: i32 },
 }
 ```
 
@@ -177,6 +183,7 @@ pub enum SysError {
 pub enum ArgError {
     /// Argument to a transcendental function (sin, cos, exp, log, ln)
     /// carries a non-dimensionless, non-angle unit.
+    /// The `function` field is under discussion (issue 5, point 5).
     DimensionedArgument {
         function: &'static str,
         found: Dimension,
@@ -192,16 +199,13 @@ pub enum ArgError {
 pub enum ParseError {
     /// Token did not match any alias or prefix-decomposition.
     UnknownToken(String),
-    /// Token matched a prefix but the companion atom is absent or invalid.
-    PrefixWithoutAtom { prefix: SiPrefix, rest: String },
-    /// Multiple valid decompositions exist and the collision table
-    /// provides no resolution. Consumers should use a more explicit form.
-    AmbiguousToken(String),
+    /// The token is a prefix with no unit after it (e.g., `k`, `kilo`).
+    PrefixWithoutAtom { prefix: SiPrefix },
     /// The token is known to be reserved or rejected in unit context
-    /// (e.g., bare `c`, bare `e`, `rem`).
+    /// (e.g., bare `c`, bare `e`, `rem`, `gal`).
     ReservedToken(String),
-    /// Unit parsed successfully but the unit's PrefixPolicy forbids
-    /// the prefix that was applied.
+    /// The token is a prefix and a unit, but the unit does not admit the
+    /// prefix (e.g., `kkg`, `kft`).
     PrefixNotAllowed {
         prefix: SiPrefix,
         unit: UnitId,
@@ -246,13 +250,13 @@ pub fn multiply(
 Computes the product of two unit expressions. Semantics:
 
 - Combine dimension exponents additively (per § 2.2 of mathcore-units).
-- Multiply scale factors.
+- Multiply scale factors, exactly (§ 4.5).
 - Result is returned in canonical form (§ 4.1).
 
 This operation is always valid — two `UnitExpression` values can always
-be multiplied, even across systems. System information is preserved in
-the canonical form atoms; the caller is responsible for system selection
-if desired.
+be multiplied, even across systems. The canonical form is written in SI
+base units, so the system of the operands is not kept in it; the caller is
+responsible for system selection if desired.
 
 **Example:**
 
@@ -329,9 +333,9 @@ Semantics:
   dimension map. When the result would be fractional, return
   `Err(DimError::IncompatibleDimensions)` — fractional dimension
   exponents are not representable in `Dimension` (integer map).
-- The scale factor is raised to `num/den`; this may be irrational and
-  is stored symbolically as `Literal(Rational(num, den))` in the
-  expression scale node.
+- The scale factor is raised to `num/den`. The result must be a `Scale`
+  again: the root of the ratio must be rational and the resulting power of
+  π a whole number. Otherwise return `Err(DimError::InexactRoot)`.
 - `den` must not be zero; caller contract (panics in debug mode).
 
 **Example:**
@@ -339,8 +343,12 @@ Semantics:
 ```
 power_rational(Watt, 1, 2)
   → dimension: L¹·M^(1/2)·T^(-3/2)  — NOT representable → Err
-power_rational(SquareMeter, 1, 2)
+power_rational(m², 1, 2)
   → dimension: L¹ = Meter             → Ok(Meter) with scale 1
+power_rational(Hectare, 1, 2)
+  → scale 10000 → 100                 → Ok(100 · Meter)
+power_rational(Acre, 1, 2)
+  → √43560 is irrational              → Err(InexactRoot)
 ```
 
 ### 3.5 `combine_additive`
@@ -399,28 +407,36 @@ implied by its `Dimension` map and `Conversion` scale.
 Semantics:
 
 - Base units (Meter, Kilogram, Second, Ampere, Kelvin, Mole, Candela,
-  Radian) are already expanded; they remain as atoms.
+  Radian) without a prefix are already expanded; they remain as atoms.
 - A named derived unit (e.g., `Newton`) whose UnitSpec has dimension
-  `{Length:1, Mass:1, Time:-2}` and `Linear { scale: 1 }` expands to
+  `{Length:1, Mass:1, Time:-2}` and `Linear` scale 1 expands to
   `Kilogram · Meter · Second⁻²`.
 - A prefixed atom (e.g., `kN = Kilo Newton`) expands by folding the
   prefix scale into the literal coefficient: `1000 · Kilogram · Meter ·
-Second⁻²`.
-- Affine-conversion units (Celsius, Fahrenheit) **cannot** be expanded
-  by simple dimensional substitution — they carry an additive offset
-  that has no unit-expression representation. `expand` on an affine unit
-  returns the atom unchanged and annotates it via the `Log` node with
-  `reference = Some(UnitId)` to preserve offset context. Callers
-  needing numeric conversion use `convert` instead.
+Second⁻²`. A prefixed base unit does the same: `km` expands to
+  `1000 · Meter`.
+- An affine unit (Celsius, Fahrenheit) **standing alone** cannot be
+  expanded: its offset has no unit-expression representation. `expand`
+  returns the atom unchanged. Callers needing numeric conversion use
+  `convert` instead.
+- An affine unit **inside a compound** measures a temperature difference,
+  so only its scale applies (§ 2.6 of mathcore-units): `W/(m²·°C)` expands
+  to `Kilogram · Second⁻³ · Kelvin⁻¹`, and `W/°F` carries the factor 9/5.
 - `FromConstant` units (SolarMass, etc.) expand to a `Binary { op: Mul,
 left: Literal(1), right: Atom { Kilogram } }` with the constant
   factor represented as `Expression::Variable(constant_symbol)` in the
   caller's expression, not inside `UnitExpression`. The unit type
   remains mass; the scale is symbolic. `expand` returns the dimensional
   atoms without the constant factor (constant factor lives in the
-  `Expression` domain, not the `UnitExpression` domain).
+  `Expression` domain, not the `UnitExpression` domain). See issue 5,
+  point 1.
 - Logarithmic units are not further expanded — their semantic content is
-  the logarithmic relationship, not a dimensional product.
+  the logarithmic relationship, not a dimensional product. The atom is
+  returned unchanged. `Log` nodes, which are logarithms written out inside
+  an expression, are returned unchanged too.
+- `expand` always goes down to base units. The one-step form that the
+  catalog records in `UnitSpec::composition` (`W = J/s`) is not produced by
+  any function here (issue 5, point 7).
 
 The result is a product of `Atom` nodes whose `UnitId` values are all SI
 base units, multiplied by `Literal` scale factors where applicable.
@@ -431,25 +447,28 @@ base units, multiplied by `Literal` scale factors where applicable.
 pub fn factor(u: &UnitExpression) -> UnitExpression
 ```
 
-Folds a base-unit product to the most specific named unit in the
-catalog that matches exactly.
+Folds a unit product to the named unit in the catalog that equals it
+exactly.
 
 Semantics:
 
-1. Compute `d = dimension(u)`.
-2. Compute the total scale `s` of `u` relative to the canonical SI
-   representation of `d`.
-3. Scan the catalog for all `UnitSpec` entries whose `dimension == d`
-   and whose `Conversion::Linear { scale }` satisfies `scale == s`.
-4. If exactly one match: return `Atom { id: match.id, prefix: None }`.
-5. If multiple matches with the same scale and dimension: apply the
-   priority order — (a) explicit `priority` tag if present, (b) named
-   SI derived (§ 5.2 of mathcore-units) over additional (§ 5.3) over
-   legacy (§ 5.4), (c) smallest catalog index as tiebreaker.
-6. If no match: return `u` unchanged (canonical form, base-unit
-   product).
-7. Affine-conversion units and logarithmic units are never returned by
-   `factor`; those must be preserved from the input context.
+1. If `u` is a single atom, return it unchanged. It is named already, and
+   replacing it could change its meaning: a sievert must not become a gray,
+   nor `km` become `1000 · m`.
+2. Compute `d = dimension(u)` and the total scale `s` of `u` (§ 4.1). If `u`
+   has no total scale, return it unchanged.
+3. If `d` is dimensionless, return the canonical form. `m/m` is the number
+   1, not a steradian or a count.
+4. Scan the catalog for all `UnitSpec` entries with dimension `d` and
+   `Conversion::Linear { scale }` where `scale` equals `s`.
+5. If exactly one matches: return `Atom { id, prefix: None }`.
+6. If several match, return the one listed in `PREFERRED` (§ 4.3). Units
+   that share dimension and scale differ in meaning, which dimension and
+   scale cannot recover, so the most general one is chosen.
+7. If none matches: return `u` in canonical form (base-unit product).
+
+Affine, logarithmic and constant-sized units are never the result of
+folding a product. They come back only when they are the input (rule 1).
 
 **Example:**
 
@@ -457,7 +476,10 @@ Semantics:
 factor(expand(Newton))    →   Newton
 factor(kg · m · s⁻²)     →   Newton
 factor(kg · m² · s⁻²)    →   Joule
-factor(kg · s⁻²)          →   (no named match) → kg·s⁻²  (unchanged)
+factor(kg · m² · s⁻³)    →   Watt      (also VA and var)
+factor(kg · s⁻²)          →   kg·s⁻²    (no named match)
+factor(Sievert)           →   Sievert
+factor(expand(Sievert))   →   Gray      (the meaning is lost in expand)
 ```
 
 ### 3.8 `dimension`
@@ -473,19 +495,19 @@ Traversal rules:
 
 | Node                     | Dimension                                              |
 | ------------------------ | ------------------------------------------------------ |
-| `Atom { id, prefix: _ }` | `catalog::lookup(id).dimension`                        |
+| `Atom { id, prefix: _ }` | `catalog::lookup(id).dimension()`                      |
 | `Literal(_)`             | empty (dimensionless)                                  |
 | `Binary { Mul, l, r }`   | `dim(l) + dim(r)` (add exponents)                      |
 | `Binary { Div, l, r }`   | `dim(l) − dim(r)` (subtract exponents)                 |
-| `Binary { Pow, l, r }`   | `dim(l) * r` where r must be Literal integer           |
+| `Binary { Pow, l, r }`   | `dim(l) * r` where r must be Literal integer (issue 5) |
 | `Binary { Add, l, r }`   | `dim(l)` (additive unification; l and r must be equal) |
 | `Binary { Sub, l, r }`   | `dim(l)` (same as Add)                                 |
 | `Unary { Neg, child }`   | `dim(child)`                                           |
 | `Unary { Inv, child }`   | `−dim(child)` (negate all exponents)                   |
 | `Log { _, _ }`           | empty (logarithmic result is dimensionless)            |
 
-**Zero-entry removal:** after each operation, entries with exponent 0
-are removed per § 2.2 of mathcore-units.
+**Zero-entry removal:** `Dimension::from_exponents` drops entries with
+exponent 0 (§ 2.2 of mathcore-units).
 
 ### 3.9 `convert`
 
@@ -513,10 +535,12 @@ Conversion emission by `Conversion` variant of `from` and `to`:
 result = value * (scale_from / scale_to)
 ```
 
-where `scale_from` is `from`'s resolved scale (including any SiPrefix
-factor) and `scale_to` is `to`'s resolved scale. Both scales are
-`Rational`; the ratio is exact. Emitted as an `Expression` multiply
-with a `Rational` literal.
+where `scale_from` and `scale_to` are the total scales of `from` and `to`
+(§ 4.1), prefixes included. Both are `Scale` values, a rational number
+times a power of π, and so is their ratio, which is exact. Emitted as an
+`Expression` multiply with a `Rational` literal. When the ratio has a power
+of π other than 0, as for degrees to radians (π/180), π is emitted as the
+symbolic constant, never as a decimal; how it is written depends on issue 2.
 
 #### Affine → Affine (or Affine → Linear, Linear → Affine)
 
@@ -533,7 +557,13 @@ x_to = (scale_from * x_from + offset_from - offset_to) / scale_to
 ```
 
 Emitted as a nested `Expression` multiply + add with `Rational`
-literals. When one of the units is Linear, its offset is zero.
+literals. When one of the units is Linear, its offset is zero. The formula
+needs no power of π, because no temperature unit has one.
+
+The offset applies only when `from` or `to` is the affine atom standing
+alone. Inside a compound the affine unit has scale only, and the conversion
+is Linear → Linear: `W/(m²·°C)` to `W/(m²·K)` is a factor of 1, without
+an offset.
 
 Example: Celsius → Fahrenheit
 
@@ -545,44 +575,49 @@ x_F = (1 * x_C + 273.15 - (273.15 - 32*5/9)) / (5/9)
 #### Logarithmic
 
 The `Conversion::Logarithmic` variant (§ 2.6 of mathcore-units) carries
-four fields: `reference: Option<UnitId>`, `reference_scale: Rational`,
-`base: LogBase`, and `factor: i32`. The canonical inversion formula is:
+five fields: `quantity: LogQuantity`, `reference: Option<UnitId>`,
+`reference_scale: StaticScale`, `base: LogBase`, and `factor: i32`. The
+canonical inversion formula is:
 
 ```
 x_si = reference_unit_value · reference_scale · base^(x_unit / factor)
 ```
 
-where `reference_unit_value` is 1.0 when `reference` is `None`
-(dimensionless plain dB or Neper), and the canonical SI value of the
-referenced unit otherwise (always 1.0 for catalog units, since they
-convert TO canonical SI). `base^(...)` is evaluated via the `LogBase`
-variant: `LogBase::Ten` → 10, `LogBase::E` → e, `LogBase::Two` → 2.
-
-The worked-out formulas for each catalog entry:
-
-| UnitId           | `reference`  | `reference_scale` | `base` | `factor` | SI inversion                              |
-| ---------------- | ------------ | ----------------- | ------ | -------- | ----------------------------------------- |
-| Decibel          | None         | 1                 | Ten    | 10       | dimensionless ratio; `10^(x/10)`          |
-| DecibelMilliwatt | Some(Watt)   | 10⁻³              | Ten    | 10       | `P_W = 10⁻³ · 10^(x/10)`                  |
-| DecibelWatt      | Some(Watt)   | 1                 | Ten    | 10       | `P_W = 1 · 10^(x/10)`                     |
-| DecibelSpl       | Some(Pascal) | 2×10⁻⁵            | Ten    | 20       | `p_Pa = 2×10⁻⁵ · 10^(x/20)`               |
-| Neper            | None         | 1                 | E      | 1        | `A = e^x` (dimensionless amplitude ratio) |
+where `reference_unit_value` is 1 when `reference` is `None` (plain dB or
+Neper), and the canonical SI value of the referenced unit otherwise (always
+1 in the current catalog: watt and pascal). `base` is 10 for
+`LogBase::Ten`, e for `LogBase::E` and 2 for `LogBase::Two`. `x_si` is a
+power or a ratio of powers when `quantity` is `Power`, and an amplitude or a
+ratio of amplitudes when it is `Amplitude`. § 7.1 lists the values for each
+unit.
 
 Logarithmic units cannot be converted to non-logarithmic units via a
 simple symbolic factor. `convert` returns
-`Err(ConvError::LogarithmicConversionAmbiguous)` when `from` or `to` is
-a logarithmic unit and the counterpart is not the same reference. Within
-the same logarithmic reference (e.g., dBm → dBm), the conversion is
-identity; between different references of the same family (e.g., dBm →
-dBW), the offset is derived from their `reference_scale` ratio:
+`Err(ConvError::LogarithmicConversionAmbiguous)` when exactly one of `from`
+and `to` is a logarithmic unit, or when their `reference` differs. Between
+two logarithmic units with the same `reference`, the levels are related by
 
 ```
-x_dBW = x_dBm + factor · log10(reference_scale_dBm / reference_scale_dBW)
-       = x_dBm + 10 · log10(10⁻³ / 1)
-       = x_dBm − 30
+x_to = x_from · (q_from / q_to) · (factor_to / factor_from) · ln(base_from) / ln(base_to)
+     + (factor_to / q_to) · log_base_to(R_from^q_from / R_to^q_to)
 ```
 
-This offset is emitted as a symbolic `Expression::Add(value, Rational(-30, 1))`.
+where `R` is the `reference_scale`, and `q` is 1 for `Power` and 2 for
+`Amplitude`. `q` accounts for a power going with the square of an
+amplitude; leaving it out makes Np to dB wrong by a factor of 2. Different
+quantities convert only as plain ratios, with `reference: None`, because the
+square of a referenced amplitude is not a power without an impedance. The
+catalog gives three cases:
+
+```
+same unit (dBm → dBm)     x_to = x_from
+x_dBW = x_dBm + 10 · log10(10⁻³ / 1) = x_dBm − 30
+x_dB  = x_Np · (2/1) · (10/1) · ln(e)/ln(10) = x_Np · 20/ln(10) ≈ 8.686 · x_Np
+```
+
+An offset is emitted as `Expression::Add(value, Rational(-30, 1))`. The
+factor 20/ln(10) is irrational and is emitted symbolically; the value type
+chosen in issue 2 must be able to represent `ln(10)`.
 
 The dBm → Watt inversion formula (non-symbolic, for reference):
 
@@ -604,7 +639,7 @@ result = value * Expression::Variable(constant_symbol(from.id))
 
 where `constant_symbol` maps a `UnitId` to its `ConstantId`'s variable
 name (e.g., `UnitId::SolarMass` → `"M_sun"`). When only one side is a
-`FromConstant` unit, the other side contributes a Rational scale.
+`FromConstant` unit, the other side contributes its `Scale`.
 Downstream resolves the variable via `mathcore_constants::lookup(id)`.
 
 ### 3.10 `choose_system`
@@ -667,10 +702,9 @@ pub fn parse_token(s: &str) -> Result<UnitExpression, ParseError>
 ```
 
 Parses a single unit token string into a `UnitExpression`. Delegates
-to `mathcore_units::alias::lookup_alias` and
-`mathcore_units::alias::lookup_with_prefix`, then enforces the
-collision-resolution rules from § 6.3 of mathcore-units. Full algorithm
-in § 6.
+to `mathcore_units::lookup_with_prefix`, which already applies the
+collision-resolution and prefix rules of § 6 of mathcore-units, and turns a
+failed lookup into a specific error. Full algorithm in § 6.
 
 ### 3.14 `parse_unit_expression`
 
@@ -701,6 +735,7 @@ in § 6.
 /// Division is '/'. Parentheses allowed for grouping.
 /// Exponentiation '^' takes integer or rational (num/den).
 /// Unicode superscripts (²³⁴) accepted as syntactic sugar for ^2, ^3, ^4.
+/// ASCII negative exponents (m^-1) are under discussion (issue 5, point 3).
 ///
 /// Operators NOT accepted (rejected with ParseError):
 ///     '+', '-'    (unit addition is dimension-unification, not syntax)
@@ -792,146 +827,173 @@ A `UnitExpression` in canonical form satisfies:
 
 **Canonicalization function (internal):**
 
-```
+```rust
 fn canonicalize(u: &UnitExpression) -> UnitExpression {
-    let dim = dimension(u);
-    let scale = total_scale(u);   // product of all Literal factors and prefix scales
-    let mut atoms: Vec<(BaseDim, i32)> = dim.0.into_iter().collect();
-    atoms.sort_by_key(|(bd, _)| *bd);
-    // build the expression tree from sorted atoms + scale
-    build_canonical(scale, &atoms)
+    match total_scale(u) {
+        // Dimension::iter yields the exponents in the order of BaseDim.
+        Some(scale) => build_canonical(scale, &dimension(u)),
+        None => u.clone(),
+    }
 }
 ```
 
-`total_scale` walks the tree collecting prefix exponents (each
-`SiPrefix` contributes `10^exponent`) and `Literal` nodes, computing
-their product as a `Rational`.
+`build_canonical` writes the scale, when it is not 1 or when there is no
+base unit, followed by one factor per base dimension.
+
+`total_scale(u) -> Option<Scale>` is the size of `u` in the canonical SI
+unit of its dimension. It is exact (§ 4.5):
+
+| Node                           | Total scale                                                      |
+| ------------------------------ | ---------------------------------------------------------------- |
+| `Atom`, `Linear` conversion    | catalog `scale` · 10^(prefix exponent)                           |
+| `Atom`, `Affine` conversion    | the same, from the `scale` field; the offset is not part of it   |
+| `Atom`, `FromConstant`         | none: the size is not a number known here                        |
+| `Atom`, `Logarithmic`          | none: the unit has no size                                       |
+| `Literal(s)`                   | `s`                                                              |
+| `Binary { Mul, l, r }`         | product                                                          |
+| `Binary { Div, l, r }`         | quotient                                                         |
+| `Binary { Pow, l, r }`         | power, where r must be Literal integer                           |
+| `Binary { Add or Sub, l, r }`  | that of l: the sum is a unification, not an addition of sizes    |
+| `Unary { Neg, child }`         | that of the child                                                |
+| `Unary { Inv, child }`         | reciprocal                                                       |
+| `Log { .. }`                   | none                                                             |
+
+A node with a child that has no total scale has none itself, and neither
+has a quotient or reciprocal of zero. An expression without a total scale is
+left as it is, so that no factor is lost silently; rule 5 above does not
+hold for it yet (issue 5, point 1).
+
+**An affine unit stands alone** when the whole `UnitExpression` is its
+`Atom`. Everywhere else it is part of a compound and contributes its scale
+only. Canonicalization is meant for compounds; `expand`, `factor` and
+`convert` treat the lone affine atom before they compute a scale.
 
 ### 4.2 Expansion algorithm
 
-```
-fn expand_atom(id: UnitId, prefix: Option<SiPrefix>) -> UnitExpression {
-    let spec = catalog::lookup(id);
-
-    // SI base units: already expanded
-    if spec.dimension.0.len() == 1
-       && spec.dimension.0.values().next() == Some(&1)
-       && spec.conversion == Linear { scale: 1 } {
-        return UnitExpression::Atom { id, prefix };
-    }
-
-    // Affine units: cannot expand dimensionally; return atom as-is
-    if matches!(spec.conversion, Conversion::Affine { .. }) {
-        return UnitExpression::Atom { id, prefix };
-    }
-
-    // Logarithmic units: return atom as-is
-    if matches!(spec.conversion, Conversion::Logarithmic { .. }) {
-        return UnitExpression::Atom { id, prefix };
-    }
-
-    // FromConstant units: the constant factor lives in the Expression
-    // domain, not UnitExpression. Return the dimension atoms without
-    // the constant scale.
-    // (Caller incorporates the constant factor into the main Expression.)
-    if matches!(spec.conversion, Conversion::FromConstant { .. }) {
-        return build_dimension_product(&spec.dimension, Rational::ONE);
-    }
-
-    // Linear: compute effective scale = spec.scale * prefix.factor
-    let scale = spec_scale(spec) * prefix_scale(prefix);
-    build_dimension_product(&spec.dimension, scale)
-}
-
+```rust
 fn expand(u: &UnitExpression) -> UnitExpression {
-    match u {
-        Atom { id, prefix } => expand_atom(*id, *prefix),
-        Binary { op, left, right } =>
-            Binary { op: *op,
-                     left: Box::new(expand(left)),
-                     right: Box::new(expand(right)) },
-        Unary { op, child } =>
-            Unary { op: *op, child: Box::new(expand(child)) },
-        Literal(_) => u.clone(),
-        Log { .. } => u.clone(),   // logarithmic nodes not decomposed
+    if let UnitExpression::Atom { id, prefix } = u {
+        let spec = catalog::lookup(*id);
+        match spec.conversion {
+            // Standing alone, the offset has no unit-expression form.
+            Conversion::Affine { .. } => return u.clone(),
+            // The constant factor lives in the Expression domain; the
+            // caller incorporates it (issue 5, point 1).
+            Conversion::FromConstant { .. } => {
+                // 10^(prefix exponent), or 1 without a prefix
+                let scale = prefix_scale(*prefix);
+                return build_canonical(scale, &spec.dimension());
+            }
+            _ => {}
+        }
     }
+    // Linear units, prefixes and affine units inside compounds are all
+    // covered by the total scale. Logarithmic atoms and Log nodes have
+    // none and are returned unchanged.
+    canonicalize(u)
 }
 ```
 
-`build_dimension_product` produces a product of SI base atoms
-weighted by their exponents and the given scale factor.
+The base unit of each dimension is a fixed list: Meter, Kilogram, Second,
+Ampere, Kelvin, Mole, Candela, Radian. It cannot be derived from the
+catalog by looking for one exponent of 1 and a scale of 1, because the lumen
+fits that description too.
 
 ### 4.3 Factoring algorithm
 
-```
-fn factor(u: &UnitExpression) -> UnitExpression {
-    let d = dimension(u);
-    let s = total_scale(u);
+```rust
+/// The unit that stands for each group of units with the same dimension
+/// and scale.
+const PREFERRED: &[UnitId] = &[
+    UnitId::Hertz,   // also Becquerel
+    UnitId::Watt,    // also VoltAmpere, Var
+    UnitId::Gray,    // also Sievert
+    UnitId::Candela, // also Lumen
+];
 
-    // 1. Find all catalog entries matching (dimension, scale)
-    let candidates: Vec<&UnitSpec> = catalog::all()
-        .filter(|spec| spec.dimension == d)
-        .filter(|spec| linear_scale(spec) == Some(s))
+fn factor(u: &UnitExpression) -> UnitExpression {
+    if let UnitExpression::Atom { .. } = u {
+        return u.clone();
+    }
+    let Some(s) = total_scale(u) else { return u.clone() };
+    let d = dimension(u);
+    if d.is_dimensionless() {
+        return canonicalize(u);
+    }
+
+    // linear_scale is None for every conversion other than Linear.
+    let candidates: Vec<UnitId> = catalog::all()
+        .iter()
+        .filter(|spec| spec.dimension() == d && linear_scale(spec).as_ref() == Some(&s))
+        .map(|spec| spec.id)
         .collect();
 
-    // 2. Priority: named SI derived > SI-derived additional > SI legacy > Imperial
-    // 3. Tiebreak: catalog index (smallest wins)
-    if let Some(best) = candidates.into_iter().min_by_key(priority_key) {
-        UnitExpression::Atom { id: best.id, prefix: None }
-    } else {
-        // No match: return input in canonical form
-        canonicalize(u)
+    match candidates.as_slice() {
+        [] => canonicalize(u),
+        [only] => atom(*only),
+        many => atom(preferred_of(many)),
     }
 }
 ```
 
-`priority_key` returns a tuple `(group, catalog_index)` where `group`
-encodes: 0 = SI derived named, 1 = SI-derived additional, 2 = SI
-legacy, 3 = Imperial, 4 = everything else.
+The catalog has no priority field, and its order is not part of its
+contract (§ 9 of mathcore-units), so the choice is written down here. A
+test checks that every group of two or more units with the same dimension
+and scale, other than the dimensionless ones, has exactly one member in
+`PREFERRED`. A catalog addition that creates a new group fails the test
+until the choice is made.
 
-**Round-trip invariant:** for all named units `u` that carry a
-`Conversion::Linear` and whose scale matches the canonical product of
-their base atoms: `factor(expand(u)) == u` holds. Affine and
-logarithmic units are exempt from this invariant (they do not fully
-round-trip through expand/factor).
+**Round-trip invariant:** for every unit `u` with `Conversion::Linear` and
+a dimension, `factor(expand(u))` has the dimension and the scale of `u`. It
+is `u` itself unless `u` shares both with a preferred unit. In the current
+catalog the exceptions are VoltAmpere and Var (Watt), Sievert (Gray),
+Becquerel (Hertz) and Lumen (Candela). Dimensionless units become a plain
+number: `factor(expand(Percent))` is `Literal(1/100)`. Affine, logarithmic
+and constant-sized units are exempt.
 
 ### 4.4 Dimension arithmetic
 
 Dimension operations are applied via the traversal in § 3.8.
-Implementation uses simple `BTreeMap` iteration. Addition and
-subtraction of `Dimension` values are helper functions internal to
-mathcore-unitalg:
+The map inside `Dimension` is private, so the helpers build new values
+through `Dimension::from_exponents`, which adds up repeated bases and drops
+zeros. They are internal to mathcore-unitalg:
 
 ```rust
 fn dim_add(a: &Dimension, b: &Dimension) -> Dimension {
-    let mut result = a.0.clone();
-    for (bd, exp) in &b.0 {
-        let entry = result.entry(*bd).or_insert(0);
-        *entry += exp;
-        if *entry == 0 { result.remove(bd); }
-    }
-    Dimension(result)
+    Dimension::from_exponents(a.iter().chain(b.iter()))
 }
 
 fn dim_sub(a: &Dimension, b: &Dimension) -> Dimension {
-    let mut result = a.0.clone();
-    for (bd, exp) in &b.0 {
-        let entry = result.entry(*bd).or_insert(0);
-        *entry -= exp;
-        if *entry == 0 { result.remove(bd); }
-    }
-    Dimension(result)
+    dim_add(a, &dim_scale(b, -1))
 }
 
 fn dim_scale(a: &Dimension, factor: i32) -> Dimension {
-    Dimension(a.0.iter()
-        .filter_map(|(bd, exp)| {
-            let new_exp = exp * factor;
-            if new_exp == 0 { None } else { Some((*bd, new_exp)) }
-        })
-        .collect())
+    Dimension::from_exponents(a.iter().map(|(base, exponent)| {
+        let scaled = exponent.checked_mul(factor).expect("the exponent fits in an i32");
+        (base, scaled)
+    }))
 }
 ```
+
+An exponent outside the `i32` range panics, as in `from_exponents`.
+
+### 4.5 Scale arithmetic
+
+mathcore-units defines two exact number types and no arithmetic on them
+(§ 2.6 of mathcore-units). `StaticScale` is the catalog form; it is turned
+into `Scale`, a `BigRational` times a whole power of π, before computing.
+The helpers are internal:
+
+| Operation             | Ratio            | Power of π    |
+| --------------------- | ---------------- | ------------- |
+| `scale_mul(a, b)`     | product          | sum           |
+| `scale_div(a, b)`     | quotient         | difference    |
+| `scale_pow(a, n)`     | power            | `n` times     |
+| `scale_root(a, n)`    | exact root       | `1/n` times   |
+
+`scale_root` returns `None` when the ratio has no rational root or the
+power of π is not divisible by `n`. Scales are never added: the offsets of
+affine units are rational and are combined as `BigRational`.
 
 ---
 
@@ -972,7 +1034,8 @@ If `target = Some(sys)`:
 
 ### 5.2 Worked examples
 
-**Example A — mixed length units, no target:**
+**Example A — mixed length units, no target:** (contradicts the example in
+§ 3.5; see issue 5, point 2)
 
 ```
 units = [Foot, Meter]
@@ -1035,46 +1098,50 @@ alias logic.
 
 ### 6.2 `parse_token` algorithm
 
-```
+```rust
 fn parse_token(s: &str) -> Result<UnitExpression, ParseError> {
     // Step 1: reject known-reserved tokens before any lookup
-    if RESERVED_TOKENS.contains(s) {
+    if RESERVED_TOKENS.contains(&s) {
         return Err(ParseError::ReservedToken(s.to_owned()));
     }
 
-    // Step 2: direct alias match (longest first, per mathcore-units § 6.1)
-    if let Some(id) = mathcore_units::alias::lookup_alias(s) {
-        return Ok(UnitExpression::Atom { id, prefix: None });
+    // Step 2: symbols, names, aliases and admissible prefixes
+    if let Some((prefix, id)) = mathcore_units::lookup_with_prefix(s) {
+        return Ok(UnitExpression::Atom { id, prefix });
     }
 
-    // Step 3: prefix + atom decomposition
-    if let Some((Some(prefix), id)) = mathcore_units::alias::lookup_with_prefix(s) {
-        // Check PrefixPolicy
-        let spec = catalog::lookup(id);
-        if spec.applies_prefix == PrefixPolicy::None {
-            return Err(ParseError::PrefixNotAllowed { prefix, unit: id });
-        }
-        return Ok(UnitExpression::Atom { id, prefix: Some(prefix) });
-    }
-
-    // Step 4: ambiguity check (multiple decompositions, no resolution)
-    if has_multiple_decompositions(s) {
-        return Err(ParseError::AmbiguousToken(s.to_owned()));
-    }
-
-    Err(ParseError::UnknownToken(s.to_owned()))
+    // Step 3: say why the lookup failed
+    Err(explain_failure(s))
 }
 ```
 
-`RESERVED_TOKENS` is a static set of strings that are valid in the main
-expression namespace but must not resolve as units: `"c"` (speed of
-light constant), `"e"` (Euler number / electron charge), `"rem"`
-(obsolete radiation unit).
+`explain_failure` tries every prefix in `SiPrefix::ALL` against the start
+of the token, by symbol (for micro both `μ` and `µ`) and by name:
+
+- Nothing follows the prefix → `PrefixWithoutAtom { prefix }`.
+- The symbol or an alias of a unit follows a prefix symbol, or a name of a
+  unit follows a prefix name → `PrefixNotAllowed { prefix, unit }`. The
+  lookup would have succeeded if the unit admitted the prefix.
+- Otherwise → `UnknownToken`. This includes mixed forms such as `kmeter`.
+
+No token has two such explanations in the current catalog, and a test keeps
+it so. An ambiguous token cannot occur: § 6.3 of mathcore-units guarantees
+at most one reading, and its CI checks it.
+
+`RESERVED_TOKENS` is a static set of strings that a user may well write but
+that must not resolve as units:
+
+- `"c"` (speed of light), `"e"` (Euler number or elementary charge): valid
+  in the main expression namespace only.
+- `"rem"`: obsolete radiation unit, replaced by the sievert.
+- `"gal"`, `"qt"`, `"pt"`, `"floz"`, and the names `"gallon"`, `"quart"`,
+  `"pint"`, `"fluid_ounce"` with their plurals: UK and US sizes differ, so
+  the token must say which one is meant (`gal_uk`, `gal_us`).
 
 ### 6.3 Collision resolution (enforced by tokenizer)
 
-The rules below implement § 6.3 of mathcore-units at the parse_token
-boundary. Each row states the token, the required resolution, and the
+The rules below are those of § 6.3 of mathcore-units as seen through
+`parse_token`. Each row states the token, the required resolution, and the
 mechanism.
 
 | Token | Required resolution     | Mechanism                                                                     |
@@ -1083,11 +1150,15 @@ mechanism.
 | `TT`  | `(Tera, Tesla)`         | No direct alias; decomp `T` (prefix) + `T` (Tesla)                            |
 | `G`   | Gauss (in unit context) | Direct alias wins; prefix `G` (Giga) requires companion atom                  |
 | `Gm`  | `(Giga, Meter)`         | No direct alias `Gm`; decomp succeeds                                         |
-| `ms`  | `(Milli, Second)`       | Listed as direct alias in mathcore-units; takes precedence over juxtaposition |
+| `ms`  | `(Milli, Second)`       | Decomp; juxtaposition is never read as a product                              |
+| `mas` | `(Milli, ArcSecond)`    | `PREFIXED_ALIASES` in mathcore-units, although ArcSecond admits no prefix     |
+| `as`  | `(Atto, Second)`        | Decomp; not an arcsecond                                                      |
+| `au`  | AstronomicalUnit        | Direct symbol, over atto + `u`                                                |
+| `kg`  | Kilogram                | Direct symbol, over kilo + `g`; same quantity                                 |
 | `m`   | Meter                   | Direct alias, bare, case-sensitive                                            |
 | `h`   | Hour                    | Direct alias; Hecto requires companion atom                                   |
 | `hm`  | `(Hecto, Meter)`        | Decomp                                                                        |
-| `d`   | Day                     | Direct alias (admitted only unambiguously per § 6.4 of mathcore-units)        |
+| `d`   | Day                     | Direct alias; Deci requires companion atom                                    |
 | `cm`  | `(Centi, Meter)`        | Decomp; Centimeter is not a standalone UnitId                                 |
 | `c`   | `ReservedToken` error   | Reserved: speed-of-light constant in main-expr context; not a unit            |
 | `e`   | `ReservedToken` error   | Reserved: Euler number / elementary charge                                    |
@@ -1096,22 +1167,32 @@ mechanism.
 | `u`   | AtomicMassUnit          | Direct alias; Micro prefix requires `μ` / `µ`                                 |
 | `P`   | Poise                   | Direct alias; Peta requires companion atom                                    |
 | `R`   | Roentgen                | Direct alias; Ronna requires companion atom                                   |
-| `ct`  | Carat                   | Direct alias; centi-tonne decomp absurd                                       |
+| `ct`  | Carat                   | Direct alias; Tonne admits no centi                                           |
 | `gr`  | Grain                   | Direct alias; never resolves to Gram                                          |
 | `g`   | Gram                    | Direct alias, bare                                                            |
+| `gal` | `ReservedToken` error   | UK and US sizes differ; likewise `qt`, `pt`, `floz`                           |
 
 ### 6.4 Prefix admissibility enforcement
 
-After resolving `(prefix, id)`, `parse_token` checks the catalog's
-`applies_prefix` for `id`:
+`lookup_with_prefix` applies the prefix policy of each unit (§ 6.4 of
+mathcore-units), so a successful lookup is always admissible and
+`parse_token` does not check the policy again. A second check against
+`UnitSpec::applies_prefix` would be wrong: it would refuse `mas` and `μas`,
+which are valid although the policy of ArcSecond is `None`.
 
-- `SiDecimal` → any prefix accepted.
-- `SiDecimalRestricted` → only power-of-3 prefixes (Kilo, Mega, Giga,
-  Tera, Peta, Exa, Zetta, Yotta, Ronna, Quetta, Milli, Micro, Nano,
-  Pico, Femto, Atto, Zepto, Yocto, Ronto, Quecto). Non-power-of-3
-  prefixes (Centi, Deci, Deca, Hecto) → `Err(ParseError::PrefixNotAllowed)`.
-- `None` → any prefix → `Err(ParseError::PrefixNotAllowed)`.
-- `Binary` → not used in v0.x; no binary prefixes accepted.
+`parse_token` only explains refusals, as `PrefixNotAllowed`:
+
+| Token | Refused because                                          |
+| ----- | -------------------------------------------------------- |
+| `kft` | Foot has policy `None`                                   |
+| `kkg` | Kilogram has policy `None`; the prefix target is Gram    |
+| `cpc` | Parsec has policy `SiMultiples`: kilo and above only     |
+
+**Printing.** Prefix symbol plus canonical symbol reads back as the same
+prefix and unit, with the exceptions of § 6.1 of mathcore-units. A consumer
+that prints a `UnitExpression` must write a prefixed ArcSecond as `mas` or
+`μas`, and a prefixed AtomicMassUnit with `Da` (`kDa`), because `au` reads
+back as the astronomical unit.
 
 ### 6.5 `parse_unit_expression` algorithm
 
@@ -1123,20 +1204,19 @@ fn parse_unit_expression(s: &str) -> Result<UnitExpression, ParseError> {
     }
 
     // Step 2: scan for additive operators and transcendental keywords —
-    // rejected immediately before any recursive descent
+    // rejected immediately before any recursive descent. A keyword counts
+    // only as a whole token: `kilogram` contains "log", `picosecond` "cos"
+    // and `quettanewton` "tan".
     for (pos, ch) in s.char_indices() {
         if ch == '+' || ch == '-' {
             return Err(ParseError::InvalidOperator { pos, found: ch });
         }
     }
-    for kw in ["log", "ln", "exp", "sin", "cos", "tan"] {
-        if s.contains(kw) {
-            // Find position of first char of keyword
-            let pos = s.find(kw).unwrap();
-            return Err(ParseError::InvalidOperator {
-                pos,
-                found: s[pos..].chars().next().unwrap(),
-            });
+    // tokens(s): the runs between operators, parentheses and whitespace
+    for (pos, token) in tokens(s) {
+        if ["log", "ln", "exp", "sin", "cos", "tan"].contains(&token) {
+            let found = token.chars().next().unwrap();
+            return Err(ParseError::InvalidOperator { pos, found });
         }
     }
 
@@ -1159,7 +1239,7 @@ fn parse_unit_expression(s: &str) -> Result<UnitExpression, ParseError> {
 //
 //   parse_exponent(s) → if s is a bare INTEGER: return Literal(n);
 //     if s matches '(' INTEGER '/' INTEGER ')': return
-//       Binary { Pow, Literal(num), Literal(den) } (rational exponent);
+//       Binary { Div, Literal(num), Literal(den) } (rational exponent);
 //     otherwise return Err(ParseError::InvalidExponent { pos }).
 //
 // Parenthesis balance is checked at each level; an unmatched '(' or ')'
@@ -1191,45 +1271,42 @@ superscript digit produces the corresponding negative integer exponent.
 
 ### 7.1 dB family conversions
 
-The dB family uses `Conversion::Logarithmic { reference, reference_scale, base, factor }`
-per § 2.6 of mathcore-units. `LogBase` (re-exported from mathcore-units)
-is the enum governing the logarithm base:
+The dB family uses `Conversion::Logarithmic { quantity, reference,
+reference_scale, base, factor }` per § 2.6 of mathcore-units. `LogBase` and
+`LogQuantity` are re-exported from there:
 
 ```rust
-// re-exported from mathcore_units::conversion
-pub use mathcore_units::conversion::LogBase;
+pub use mathcore_units::{LogBase, LogQuantity};
 // LogBase::Ten  — base 10 (all dB variants)
 // LogBase::E    — base e  (Neper)
-// LogBase::Two  — base 2  (reserved, not used in v0.1.0 catalog)
+// LogBase::Two  — base 2  (reserved, not used in the v0.1.0 catalog)
+// LogQuantity::Power, LogQuantity::Amplitude — what the logarithm is taken of
 ```
 
 The physical SI-inversion formula for each catalog entry
 (`x_si = reference_unit_value · reference_scale · base^(x_unit / factor)`):
 
-| UnitId           | `reference`  | `reference_scale` | `base`         | `factor` | SI inversion                                                  |
-| ---------------- | ------------ | ----------------- | -------------- | -------- | ------------------------------------------------------------- |
-| Decibel          | None         | 1                 | `LogBase::Ten` | 10       | dimensionless; `10^(x/10)` (power) or `10^(x/20)` (amplitude) |
-| DecibelMilliwatt | Some(Watt)   | 10⁻³              | `LogBase::Ten` | 10       | `P_W = 10⁻³ · 10^(x/10)`                                      |
-| DecibelWatt      | Some(Watt)   | 1                 | `LogBase::Ten` | 10       | `P_W = 1 · 10^(x/10)`                                         |
-| DecibelSpl       | Some(Pascal) | 2×10⁻⁵            | `LogBase::Ten` | 20       | `p_Pa = 2×10⁻⁵ · 10^(x/20)`                                   |
-| Neper            | None         | 1                 | `LogBase::E`   | 1        | `A = e^x` (dimensionless amplitude ratio)                     |
+| UnitId           | `quantity`  | `reference`  | `reference_scale` | `base` | `factor` | SI inversion                              |
+| ---------------- | ----------- | ------------ | ----------------- | ------ | -------- | ----------------------------------------- |
+| Decibel          | `Power`     | None         | 1                 | Ten    | 10       | power ratio; `10^(x/10)`                  |
+| DecibelMilliwatt | `Power`     | Some(Watt)   | 10⁻³              | Ten    | 10       | `P_W = 10⁻³ · 10^(x/10)`                  |
+| DecibelWatt      | `Power`     | Some(Watt)   | 1                 | Ten    | 10       | `P_W = 1 · 10^(x/10)`                     |
+| DecibelSpl       | `Amplitude` | Some(Pascal) | 2×10⁻⁵            | Ten    | 20       | `p_Pa = 2×10⁻⁵ · 10^(x/20)`               |
+| Neper            | `Amplitude` | None         | 1                 | E      | 1        | amplitude ratio; `e^x`                    |
 
-**Power vs. amplitude factor:** `factor = 10` for power quantities
-(intensity, power density, voltage squared normalized to impedance);
-`factor = 20` for amplitude quantities (voltage, current, field
-amplitude). The `factor` field in `Conversion::Logarithmic` encodes
-this distinction per unit.
+**Power and amplitude:** plain `dB` is always a power ratio, and `Np` always
+an amplitude ratio, as in the SI Brochure. `factor` is 10 for a decibel of
+power and 20 for a decibel of amplitude, so that the same physical change
+has the same number of decibels either way.
 
-**`reference_scale` encodes the per-variant reference level** directly,
-replacing any implicit "offset for milli/μPa" workaround from earlier
-drafts. For variants with no physical reference (plain Decibel, Neper),
-`reference` is `None` and `reference_scale` is 1.
+**`reference_scale` encodes the per-variant reference level** directly. For
+variants with no physical reference (plain Decibel, Neper), `reference` is
+`None` and `reference_scale` is 1.
 
-**Neper:** uses `base: LogBase::E` (natural logarithm). The inversion
-is `A = e^(x_Np)` — dimensionless amplitude ratio referenced to 1.
-Conversion between Neper and dB: `1 Np = 20/ln(10) dB ≈ 8.686 dB`.
-`convert(Neper, Decibel)` emits the exact symbolic factor derived from
-the `LogBase::E` vs `LogBase::Ten` base ratio.
+**Neper and decibel:** 1 Np is an amplitude ratio e, hence a power ratio
+e², hence `10 · log10(e²) = 20/ln(10) ≈ 8.686 dB`. Equating the two ratios
+without squaring would give half of that. `convert(Neper, Decibel)` emits
+the exact symbolic factor by the formula of § 3.9.
 
 ### 7.2 `combine_additive` and logarithmic units
 
@@ -1242,15 +1319,16 @@ only within the same logarithmic reference:
   permitted and returns `unified_unit = dBm`, `factors = (1, 1)`,
   `offsets = (0, 0)`. It is left to the caller to recognize that the
   result is a symbolic expression, not a physical sum.
-- `dBm + dBW` have the same underlying dimension (Power) but different
-  logarithmic references. `combine_additive` converts `dBW` to `dBm`
+- `dBm + dBW` have the same dimension (Power) and the same reference (Watt)
+  but a different `reference_scale`. `combine_additive` converts `dBW` to `dBm`
   via the 30 dB offset (see § 3.9 logarithmic conversion) and returns
   the result in `dBm`.
 - `dBm + Watt` mixes a logarithmic unit with a linear power unit.
   `combine_additive` returns `Err(DimError::LogarithmicReferenceMismatch)`.
   thales must unwrap the logarithmic relationship before combining.
 - `Decibel + <dimensionless>` is accepted: plain Decibel is
-  dimensionless; a dimensionless addend is compatible.
+  dimensionless; a dimensionless addend is compatible. A neper converts by
+  the factor of § 3.9; for a plain number see issue 5, point 6.
 
 ### 7.3 Logarithmic reference compatibility predicate
 
@@ -1261,17 +1339,20 @@ fn log_refs_compatible(
 ) -> Result<(), DimError>
 ```
 
+An operand is logarithmic when it is an `Atom` whose catalog conversion is
+`Conversion::Logarithmic`, and its reference is the `reference` field of
+that conversion. `UnitExpression::Log` plays no part in this: it is a
+logarithm written out inside an expression, and its own `reference` means
+"divided by exactly one of that unit" (§ 2.8 of mathcore-units).
+
 Two unit expressions are logarithmically compatible for additive
 operations if:
 
-1. Neither is a `Log` node with a non-None `reference` (i.e., neither
-   is a reference-bearing dB variant), OR
-2. Both have the same `reference` (same `Option<UnitId>`), OR
-3. Both have different references but the same underlying linear
-   dimension (same physical quantity — convertible by an offset, see
-   § 7.2).
-4. One is dimensionless (`Log { reference: None, ... }` = plain
-   Decibel / Neper) and the other is also dimensionless.
+1. Neither is a logarithmic unit with a reference, OR
+2. Both have the same reference: the same unit, or two units that differ in
+   `reference_scale` only and convert by an offset (dBm and dBW, § 7.2), OR
+3. One is a plain ratio (Decibel, Neper) and the other is also
+   dimensionless. See issue 5, point 6, for a plain number.
 
 Any other combination → `Err(DimError::LogarithmicReferenceMismatch)`.
 
@@ -1282,7 +1363,7 @@ Any other combination → `Err(DimError::LogarithmicReferenceMismatch)`.
 ### 8.1 Pattern
 
 When a `UnitSpec` carries `Conversion::FromConstant { id: ConstantId }`,
-the unit's scale factor is not a `Rational` — it equals the numeric
+the unit's scale factor is not a `StaticScale` — it equals the numeric
 value of the physical constant identified by `id`, which is stored in
 `mathcore-constants`.
 
@@ -1342,7 +1423,7 @@ convert(
 ## 9. Wire format
 
 mathcore-unitalg introduces no new serde types beyond the error enums listed in
-§ 2.2. Serialization of `UnitExpression`, `Dimension`, `UnitId`, and
+§ 2.2. Serialization of `UnitExpression`, `Dimension`, `Scale`, `UnitId`, and
 `SiPrefix` is owned entirely by mathcore-units (per § 7 of
 mathcore-units).
 
@@ -1371,6 +1452,10 @@ feature and mathcore-unitalg's serde feature.
 - `power_rational`: fractional exponents that result in integer
   dimensions succeed; fractional results fail.
 - `dimension`: traversal covers all node variants.
+- `total_scale`: every row of the table in § 4.1; exact values with a power
+  of π (Degree, Parsec); none for constant-sized and logarithmic units.
+- Affine units: `expand(°C)` is unchanged, `expand(W/(m²·°C))` equals
+  `expand(W/(m²·K))`, `expand(W/°F)` carries the factor 9/5.
 - `is_compatible`: reflexivity, symmetry, incompatible pair.
 - `check_transcendental_argument`: all six passing cases (Radian,
   Degree, ArcMinute, ArcSecond, Count, empty); representative failing
@@ -1388,27 +1473,37 @@ For every `UnitId` variant:
 
 ### 10.3 Round-trip tests
 
-For every named unit `id` whose `Conversion` is `Linear`:
+For every named unit `id` whose `Conversion` is `Linear` and whose
+dimension is not empty, with `u = Atom { id, prefix: None }`:
 
 ```
-assert_eq!(factor(expand(Atom { id, prefix: None })), Atom { id, prefix: None });
+let f = factor(&expand(&u));
+assert_eq!(dimension(&f), dimension(&u));
+assert_eq!(total_scale(&f), total_scale(&u));
+assert_eq!(f, u);   // except the five units listed in § 4.3
 ```
 
-Affine units (DegreeCelsius, DegreeFahrenheit, DegreeRankine) and
-logarithmic units (Decibel family, Neper) are excluded from this
-assertion; they survive `expand` unchanged and `factor` does not
-reconstruct them.
+The test names the five exceptions with their expected result, so that an
+unintended sixth one fails. A second test covers the groups themselves: each
+has exactly one member in `PREFERRED`. For every unit, with every prefix it
+admits, `factor(u) == u`.
+
+Affine units (DegreeCelsius, DegreeFahrenheit), logarithmic units (Decibel
+family, Neper) and constant-sized units are excluded from the first
+assertions. DegreeRankine is linear and is included.
 
 ### 10.4 Collision audit test (CI-gated)
 
-Iterates the full alias table (both direct aliases and every valid
-prefix-atom decomposition):
+Iterates every token of mathcore-units (symbols, names, aliases,
+`PREFIXED_ALIASES` and every admissible prefix-atom decomposition):
 
-1. Every token resolves to exactly one `(Option<SiPrefix>, UnitId)`.
-2. No two tokens resolve to the same result via different paths unless
-   they are explicit duplicate aliases.
-3. `RESERVED_TOKENS` set is exhaustive: no token in the reserved list
-   accidentally resolves to a valid unit via direct alias.
+1. `parse_token` and `parse_unit_expression` both accept the token and
+   return the prefix and unit of `lookup_with_prefix`. This includes
+   `kilogram`, which contains a rejected keyword.
+2. No token in `RESERVED_TOKENS` resolves in `lookup_with_prefix`.
+3. Every inadmissible combination of a prefix and a unit gives exactly one
+   `PrefixNotAllowed` explanation, with that prefix and unit. Combinations
+   that spell a valid token (`min`) or a reserved one (`pt`) are left out.
 
 This test mirrors the mathcore-units CI audit (§ 6 of mathcore-units)
 but tests the enforcement layer in mathcore-unitalg rather than the raw tables.
@@ -1431,7 +1526,7 @@ assert_eq!(ns_dim, n_hz);             // ✓
 // sin(m) rejected; sin(rad) accepted; sin(1) accepted
 assert!(check_transcendental_argument(&Atom(Meter)).is_err());
 assert!(check_transcendental_argument(&Atom(Radian)).is_ok());
-assert!(check_transcendental_argument(&Literal(Rational::ONE)).is_ok());
+assert!(check_transcendental_argument(&Literal(one)).is_ok());  // one: Scale
 ```
 
 ### 10.7 Conversion emission
@@ -1442,6 +1537,14 @@ assert!(check_transcendental_argument(&Literal(Rational::ONE)).is_ok());
   emits `Add(Mul(x, Rational(9, 5)), Rational(32, 1))`.
 - `FromConstant` conversion: `convert(x, SolarMass, Kilogram)` emits
   `Mul(x, Variable("M_sun"))`.
+- Conversion with π: `convert(x, Degree, Radian)` emits the exact factor
+  π/180, with π symbolic.
+- Logarithmic conversion: `convert(x, DecibelMilliwatt, DecibelWatt)` emits
+  the offset −30; `convert(x, Neper, Decibel)` emits the factor 20/ln(10),
+  not 10/ln(10); `convert(x, DecibelMilliwatt, Watt)` and
+  `convert(x, DecibelMilliwatt, DecibelSpl)` fail.
+- Affine unit in a compound: `convert(x, W/(m²·°C), W/(m²·K))` emits no
+  offset.
 
 ### 10.8 `parse_unit_expression` tests
 
@@ -1516,6 +1619,8 @@ assert!(matches!(
     parse_unit_expression("m^1.5").unwrap_err(),
     ParseError::InvalidExponent { .. }
 ));
+// A unit name that contains a keyword is not a function
+assert!(parse_unit_expression("kilogram/s").is_ok());
 // Unknown token propagated from parse_token
 assert!(matches!(
     parse_unit_expression("unkn").unwrap_err(),
@@ -1545,6 +1650,7 @@ mathcore-unitalg/
 │   ├── additive.rs                  # combine_additive, AdditiveResult
 │   ├── structural.rs                # expand, factor, canonicalize
 │   ├── dimension.rs                 # dimension(), dim_add/sub/scale helpers
+│   ├── scale.rs                     # total_scale, exact arithmetic on Scale (§ 4.5)
 │   ├── convert.rs                   # convert, conversion emission
 │   ├── system.rs                    # choose_system, SysError
 │   ├── check.rs                     # is_compatible, check_transcendental_argument
@@ -1554,7 +1660,7 @@ mathcore-unitalg/
 └── tests/
     ├── catalog_coverage.rs          # every UnitId round-trips without panic
     ├── collision_audit.rs           # all tokens resolve unambiguously (CI-gated)
-    ├── round_trip.rs                # factor(expand(u)) == u for Linear units
+    ├── round_trip.rs                # factor(expand(u)) for Linear units (§ 10.3)
     ├── dimension_arithmetic.rs      # sanity checks on dim_add/sub/scale
     ├── convert.rs                   # emission correctness (linear, affine, log, const)
     ├── transcendental.rs            # check_transcendental_argument
@@ -1575,8 +1681,9 @@ mathcore-unitalg/
   mathlex.
 - Feature flags:
   - `default = ["std"]`
-  - `std`: enables `std::collections` (otherwise `alloc`-only).
-  - `serde`: enables serde derives on error types.
+  - `std`: passed on to mathcore-units; this crate itself needs only `alloc`.
+  - `serde`: enables serde derives on error types, and mathcore-units' own
+    `serde` feature.
 
 ---
 
@@ -1589,22 +1696,22 @@ mathcore-unitalg/
 | UA-3  | `power_rational` accepts rational exponents; returns error when result dimension exponents are non-integer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Blocker  |
 | UA-4  | `combine_additive` enforces dimension equality and logarithmic-reference compatibility before returning `AdditiveResult`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Blocker  |
 | UA-5  | `AdditiveResult` carries factor and offset fields as `Expression` values (symbolic, not numeric) for both operands                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Blocker  |
-| UA-6  | `expand` unfolds all `Linear`-conversion atoms to SI base products; leaves affine and logarithmic atoms unchanged                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Blocker  |
-| UA-7  | `factor` folds base-unit products to the most specific named catalog entry; priority order enforced; tiebreak is catalog index                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Blocker  |
-| UA-8  | `factor(expand(u)) == u` for all named units with `Conversion::Linear`; no assertion for affine or logarithmic units                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Blocker  |
+| UA-6  | `expand` unfolds all `Linear`-conversion atoms to SI base products; leaves logarithmic atoms and lone affine atoms unchanged; an affine unit inside a compound contributes its scale only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Blocker  |
+| UA-7  | `factor` folds base-unit products to the named catalog entry with the same dimension and scale; a single atom is returned unchanged; where several entries match, the one in `PREFERRED` is chosen                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Blocker  |
+| UA-8  | `factor(expand(u))` has the dimension and scale of `u` for every unit with `Conversion::Linear` and a dimension, and equals `u` except for the units listed in § 4.3; no assertion for affine, logarithmic or constant-sized units                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Blocker  |
 | UA-9  | `dimension` is a pure, total function over all `UnitExpression` variants                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Blocker  |
 | UA-10 | `convert` emits symbolic `Expression` fragments; never evaluates numerically; `FromConstant` units emit `Expression::Variable`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Blocker  |
-| UA-11 | Linear and affine conversion formulas are exact (`Rational` arithmetic, no floating-point)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Blocker  |
+| UA-11 | Linear and affine conversion formulas are exact (`Scale` arithmetic: big rationals and whole powers of π, no floating-point)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Blocker  |
 | UA-12 | `choose_system` implements first-wins heuristic with explicit-target fast path; returns `SysError` when no system covers all operands                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Blocker  |
 | UA-13 | `is_compatible` is a pure dimension-equality predicate                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Required |
 | UA-14 | `check_transcendental_argument` returns `Ok(())` iff dimension is empty or pure angle; all other dimensions return `Err(ArgError)`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Blocker  |
-| UA-15 | `parse_token` delegates to mathcore-units alias + prefix tables; enforces all § 6.3 collision resolutions; rejects reserved tokens                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Blocker  |
-| UA-16 | Prefix admissibility enforced per `PrefixPolicy` at `parse_token` time                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Blocker  |
-| UA-17 | Canonical form is deterministic: two equal units produce structurally identical `UnitExpression` trees                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Blocker  |
+| UA-15 | `parse_token` delegates to `mathcore_units::lookup_with_prefix`, which resolves collisions (§ 6.3 of mathcore-units); rejects reserved tokens                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Blocker  |
+| UA-16 | Prefix admissibility is decided by `lookup_with_prefix`; `parse_token` does not check it again and reports a refused prefix as `PrefixNotAllowed`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Blocker  |
+| UA-17 | Canonical form is deterministic: two equal units produce structurally identical `UnitExpression` trees (constant-sized and logarithmic units: issue 5)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Blocker  |
 | UA-18 | Collision audit test runs in CI; covers full alias table + prefix decompositions; zero ambiguity tolerance                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Blocker  |
 | UA-19 | `no_std + alloc` support; no `std`-only dependencies behind the `std` feature flag                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Required |
 | UA-20 | No dependency on thales, mathlex, mathlex-eval, or `Arc<Expr>`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Blocker  |
-| UA-21 | Logarithmic unit mixing in `combine_additive`: same reference permitted; different reference with same dimension converted via offset; linear + logarithmic rejected                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Required |
+| UA-21 | Logarithmic unit mixing in `combine_additive`: same reference permitted, with an offset where `reference_scale` differs and a factor between neper and decibel; linear + logarithmic rejected                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Required |
 | UA-22 | dBm conversion formula documented and tested: `P_W = 0.001 * 10^(x_dBm / 10)` is a thales-level expansion; mathcore-unitalg emits only the offset expression for dB-to-dB conversions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Required |
 | UA-23 | Constant symbol mapping table (`ConstantId` → variable string) is static, exhaustive for all `FromConstant` catalog entries, and coordinated with mathlex variable names                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Required |
 | UA-24 | `AdditiveResult` serde-capable (opt-in) only when both mathlex serde and mathcore-unitalg serde features are enabled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | Optional |
@@ -1627,9 +1734,10 @@ Decisions confirmed during spec drafting (2026-04-22):
    arithmetic for downstream consumers.
 
 3. **Affine units excluded from expand/factor round-trip.** The additive
-   offset in Celsius / Fahrenheit / Rankine has no representation in
+   offset in Celsius / Fahrenheit has no representation in
    a pure `UnitExpression` dimension product. `expand` returns these
-   atoms unchanged; `factor` never reconstructs them. Callers needing
+   atoms unchanged when they stand alone; `factor` never produces them from
+   a product. Callers needing
    temperature conversion always go through `convert`.
 
 4. **Logarithmic inversion is thales's responsibility.** The dBm → Watt
@@ -1674,7 +1782,8 @@ Decisions confirmed during spec drafting (2026-04-22):
    flag the combination for the user.
 
 10. **No floating-point in mathcore-unitalg core.** All scale factors, offsets,
-    and rational exponents are represented as `Rational` (exact). The
+    and rational exponents are exact: `Scale`, `StaticScale` or `BigRational`
+    from mathcore-units, with powers of π kept apart. The
     only path to floating-point is via mathlex-eval or thales's
     numerical evaluation passes. This is consistent with thales Rule 5
     (zero technical debt) and with the alloc-only target.
@@ -1691,45 +1800,40 @@ Decisions confirmed during spec drafting (2026-04-22):
     Requirement UA-26 captures this contract; tests live in
     `tests/parse_unit_expression.rs` (§ 10.8).
 
+Proposed in draft 2 (2026-12-23), to be confirmed in the review:
+
+12. **Units that share dimension and scale fold to one of them.** Watt, VA
+    and var; gray and sievert; hertz and becquerel; candela and lumen.
+    Dimension and scale cannot tell them apart, so the round trip through
+    `expand` is not exact for five units, and `factor` returns the more
+    general unit. `factor` leaves a single atom alone, so a sievert that was
+    never expanded stays a sievert.
+
+13. **A dimensionless product folds to a number**, never to a steradian,
+    count or percent.
+
+14. **An affine unit inside a compound measures a difference.** Only its
+    scale applies there; the offset belongs to the lone atom.
+
+15. **`expand` goes to base units only.** A one-step form (`W = J/s`) would
+    be a function of its own (issue 5, point 7).
+
+16. **Prefix refusals are explained after the lookup.** mathcore-units
+    decides admissibility, and `parse_token` only works out which prefix and
+    unit were refused.
+
 ---
 
-## 15. Flagged open issues
+## 15. Relation to mathcore-units
 
-Issues identified during reading of mathcore-units SPECIFICATION.md
-that may affect mathcore-unitalg. Issues resolved by the foundation amendment
-of 2026-04-22 are marked accordingly.
+The three questions raised against earlier drafts of mathcore-units
+(logarithm base, dimensionless references, reference level of dBSPL) are
+settled in its frozen specification. Two notes remain:
 
-1. **RESOLVED.** `Conversion::Logarithmic.base` is now `LogBase` enum
-   (`LogBase::Ten / LogBase::E / LogBase::Two`), resolving the inability
-   to represent `e` as a `u32`. See mathcore-units § 2.6 (amended
-   2026-04-22). mathcore-unitalg imports `LogBase` via re-export from
-   `mathcore_units::conversion`. No special-casing of Neper required.
-
-2. **RESOLVED.** `Conversion::Logarithmic.reference` is now
-   `Option<UnitId>`. `None` represents the dimensionless case (plain
-   Decibel, Neper); `Some(id)` carries the physical reference unit for
-   dBm, dBW, and dB SPL. See mathcore-units § 2.6 (amended 2026-04-22).
-   The `log_refs_compatible` predicate in § 7.3 of this spec already
-   used `Option<UnitId>` throughout — it is now aligned with the
-   foundation type.
-
-3. **RESOLVED.** The relationship between `UnitExpression::Log.reference`
-   (§ 2.8 of mathcore-units) and `Conversion::Logarithmic.reference`
-   (§ 2.6) is clarified by the amendment: both fields are
-   `Option<UnitId>`. The catalog's `Conversion::Logarithmic.reference`
-   is the authoritative reference unit for a given `UnitId`. The
-   `UnitExpression::Log.reference` carries the same value when the
-   expression tree is built from a catalog atom (i.e., it reflects the
-   catalog entry). In mathcore-unitalg's `log_refs_compatible` predicate (§ 7.3),
-   the reference is read from the `UnitExpression::Log.reference` field
-   of each operand — which is populated from the catalog at
-   `UnitExpression` construction time. No override semantics exist for
-   v0.1.0; the field is set, not overridden.
-
-4. **Documentation note (intentional, not a bug).** `AstronomicalUnit`,
+1. **Astronomical units exist twice, on purpose.** `AstronomicalUnit`,
    `LightYear`, and `Parsec` appear in both `UnitId` (§ 2.4) and
    `ConstantId` (§ 4) of mathcore-units. This is intentional per
-   mathcore-units § 4 (amended 2026-04-22): as `UnitId` the entries are
+   mathcore-units § 4: as `UnitId` the entries are
    used in unit-annotation context (`5 ly` = five lightyears of length,
    `Conversion::Linear`); as `ConstantId` they are used in
    main-expression context (`c · t / lightyear` where `lightyear` is a
@@ -1738,19 +1842,6 @@ of 2026-04-22 are marked accordingly.
    the catalog (`Linear` conversion) and never needs to distinguish
    whether the same quantity also exists as a `ConstantId`.
 
-5. **RESOLVED.** `Year` alias `yr` (and `year`, `years`) is now
-   explicitly listed in mathcore-units § 6.2 alias table (amended
-   2026-04-22). The audit-critical note is that `y` is NOT accepted as
-   a Year alias — it is the Yocto prefix (10⁻²⁴); and `a` is NOT
-   accepted — it is the Atto prefix (10⁻¹⁸). The foundation § 6.2
-   table now documents this explicitly. mathcore-unitalg's tokenizer requires no
-   additional special-casing: `yr` is a direct alias, not a
-   collision-resolution case.
-
-6. **RESOLVED.** `DecibelSpl`'s reference level is now fully specified
-   via `Conversion::Logarithmic { reference: Some(Pascal), reference_scale: 2×10⁻⁵, base: LogBase::Ten, factor: 20 }`.
-   The `reference_scale` field (added in the amendment to § 2.6 of
-   mathcore-units) encodes the 20 μPa reference level directly as a
-   rational scale on the Pascal reference unit. No separate offset field
-   or implicit convention is needed. See mathcore-units § 5.6 (amended
-   2026-04-22).
+2. **`y` and `a` are not years.** `yr`, `year` and `years` are. `y` is the
+   prefix yocto and `a` the prefix atto, so both alone give
+   `PrefixWithoutAtom`.
