@@ -141,6 +141,12 @@ pub enum ExpressionError {
         lhs: Dimension,
         rhs: Dimension,
     },
+    /// An exponent is outside the range of `i32`.
+    ExponentOverflow,
+    /// The scale needs more than `MAX_SCALE_BITS` (§ 4.6).
+    ScaleTooLarge,
+    /// The expression nests deeper than `MAX_DEPTH` (§ 4.6).
+    TooDeep,
 }
 ```
 
@@ -270,6 +276,9 @@ pub enum ParseError {
     InvalidExponent { pos: usize },
     /// The input string was empty or contained only whitespace.
     EmptyExpression,
+    /// The expression nests deeper than `MAX_DEPTH` (§ 4.6). `pos` is the
+    /// byte offset of the first factor or parenthesis beyond the limit.
+    TooDeep { pos: usize },
 }
 ```
 
@@ -280,6 +289,13 @@ pub enum ParseError {
 Every function listed below is `pub` and lives in the crate root
 (`mathcore_unitalg::<fn>`). All `UnitExpression` arguments are borrowed; return
 values are owned.
+
+**Errors, not panics.** Every mistake a caller can make comes back as an
+error that the caller can handle, and never as a made-up or empty result.
+The crate panics only for a fault inside itself, such as a broken invariant.
+There is no `unwrap`, `expect`, `panic!` or unchecked index on anything that
+depends on what the caller supplies. Chris decided this on 2026-12-23 for
+every library he writes.
 
 ### 3.0 Which expressions are units
 
@@ -305,6 +321,8 @@ them returns a made-up unit in place of an error.
 - **Zero.** Dividing by an expression with a scale of zero is a
   `DivisionByZero`.
 - **Sums.** Both sides of an `Add` or `Sub` must have the same dimension.
+- **Limits.** Exponents fit in an `i32`, and the scale and the depth stay
+  within the limits of § 4.6.
 
 ### 3.1 `multiply`
 
@@ -407,7 +425,8 @@ Semantics:
 - The scale factor is raised to `num/den`. The result must be a `Scale`
   again: the root of the ratio must be rational and the resulting power of
   π a whole number. Otherwise return `Err(ExpressionError::InexactRoot)`.
-- `den` must not be zero; caller contract (panics in debug mode).
+- `num/den` is brought to lowest terms with a positive denominator first.
+  A `den` of zero returns `Err(ExpressionError::DivisionByZero)`.
 
 **Example:**
 
@@ -1062,23 +1081,13 @@ through `Dimension::from_exponents`, which adds up repeated bases and drops
 zeros. They are internal to mathcore-unitalg:
 
 ```rust
-fn dim_add(a: &Dimension, b: &Dimension) -> Dimension {
-    Dimension::from_exponents(a.iter().chain(b.iter()))
-}
-
-fn dim_sub(a: &Dimension, b: &Dimension) -> Dimension {
-    dim_add(a, &dim_scale(b, -1))
-}
-
-fn dim_scale(a: &Dimension, factor: i32) -> Dimension {
-    Dimension::from_exponents(a.iter().map(|(base, exponent)| {
-        let scaled = exponent.checked_mul(factor).expect("the exponent fits in an i32");
-        (base, scaled)
-    }))
-}
+fn dim_add(a: &Dimension, b: &Dimension) -> Result<Dimension, ExpressionError>
+fn dim_scale(a: &Dimension, factor: i32) -> Result<Dimension, ExpressionError>
 ```
 
-An exponent outside the `i32` range panics, as in `from_exponents`.
+Both add and multiply with `checked_add` and `checked_mul` and return
+`ExponentOverflow` when an exponent leaves the `i32` range. They must do so
+before calling `from_exponents`, which panics in that case.
 
 ### 4.5 Scale arithmetic
 
@@ -1097,6 +1106,31 @@ The helpers are internal:
 `scale_root` returns `None` when the ratio has no rational root or the
 power of π is not divisible by `n`. Scales are never added: the offsets of
 affine units are rational and are combined as `BigRational`.
+
+### 4.6 Limits
+
+A short input can ask for an enormous result: `ft^2000000000` has a scale of
+several gigabytes, and a million opening parentheses exhaust the call stack.
+Both would end the program instead of returning an error. Two constants, both
+public, bound the work:
+
+| Constant         | Value  | What it bounds                                                                  |
+| ---------------- | ------ | ------------------------------------------------------------------------------- |
+| `MAX_SCALE_BITS` | 65 536 | bits of the numerator and of the denominator of a scale, about 19 700 digits     |
+| `MAX_DEPTH`      | 128    | levels of nesting in an expression, and nested parentheses while parsing         |
+
+- The size of a product or power is estimated from its operands before it is
+  computed. The estimate is never too small, so nothing large is ever
+  allocated. `ft^1000` is far inside the limit.
+- A product of units written in a row nests one level per factor, so
+  `parse_unit_expression` takes up to 129 factors. JSON is stricter:
+  `serde_json` reads about 60 nested operators by default (§ 7 of
+  mathcore-units).
+- `reduce` visits the children of a node before the node and keeps the
+  pending nodes in a `Vec`, not on the call stack. Written as a recursion it
+  overflowed a stack of 1 MiB at 128 levels in a debug build; with the `Vec`
+  it runs in 64 KiB. The parser recurses only for parentheses, and 128 of them
+  fit in 512 KiB.
 
 ---
 
@@ -1566,6 +1600,11 @@ feature and mathcore-unitalg's serde feature.
 - Units kept by name: `multiply(SolarMass, Meter)` contains both, dividing by
   the meter gives the solar mass back, `M_sun/M_sun` is the number 1, and
   `expand(kDa)` is `1000 · Da`.
+- Limits, on a thread with a stack of 512 KiB: `ft^2000000000` and
+  `((ft^1000)^1000)^1000` give `ScaleTooLarge`; a million parentheses, a
+  million factors and a tree a million levels deep give `TooDeep`;
+  `power(m², i32::MAX)` gives `ExponentOverflow`; `power_rational(m, 1, 0)`
+  gives `DivisionByZero`.
 - `ExpressionError`: one test per variant, and each of them through every
   public function that takes a `UnitExpression`.
 - Affine units: `expand(°C)` is unchanged, `expand(W/(m²·°C))` equals
@@ -1633,11 +1672,11 @@ but tests the enforcement layer in mathcore-unitalg rather than the raw tables.
 
 ```
 // Newton / Second = Newton · Hertz dimensionally?
-let n = dimension(&Atom(Newton));     // {L:1, M:1, T:-2}
-let s = dimension(&Atom(Second));     // {T:1}
-let ns_dim = dim_sub(&n, &s);         // {L:1, M:1, T:-3}
-let hz = dimension(&Atom(Hertz));     // {T:-1}
-let n_hz = dim_add(&n, &hz);          // {L:1, M:1, T:-3}
+let n = dimension(&Atom(Newton))?;    // {L:1, M:1, T:-2}
+let s = dimension(&Atom(Second))?;    // {T:1}
+let ns_dim = dim_add(&n, &dim_scale(&s, -1)?)?;  // {L:1, M:1, T:-3}
+let hz = dimension(&Atom(Hertz))?;    // {T:-1}
+let n_hz = dim_add(&n, &hz)?;         // {L:1, M:1, T:-3}
 assert_eq!(ns_dim, n_hz);             // ✓
 ```
 
@@ -1788,7 +1827,7 @@ mathcore-unitalg/
 │   ├── ops.rs                       # multiply, divide, power, power_rational
 │   ├── additive.rs                  # combine_additive, AdditiveResult
 │   ├── structural.rs                # expand, factor, canonicalize
-│   ├── dimension.rs                 # dimension(), dim_add/sub/scale helpers
+│   ├── dimension.rs                 # dimension(), dim_add/dim_scale helpers
 │   ├── reduce.rs                    # Reduced, reduce, build_canonical (§ 4.1)
 │   ├── scale.rs                     # exact arithmetic on Scale (§ 4.5)
 │   ├── convert.rs                   # convert, conversion emission
@@ -1801,7 +1840,7 @@ mathcore-unitalg/
     ├── catalog_coverage.rs          # every UnitId round-trips without panic
     ├── collision_audit.rs           # all tokens resolve unambiguously (CI-gated)
     ├── round_trip.rs                # factor(expand(u)) for Linear units (§ 10.3)
-    ├── dimension_arithmetic.rs      # sanity checks on dim_add/sub/scale
+    ├── dimension_arithmetic.rs      # sanity checks on dim_add/dim_scale
     ├── convert.rs                   # emission correctness (linear, affine, log, const)
     ├── transcendental.rs            # check_transcendental_argument
     ├── parse_unit_expression.rs     # parse_unit_expression positive + error cases (§ 10.8)
@@ -1858,6 +1897,7 @@ mathcore-unitalg/
 | UA-25 | Wire format for error enums uses `#[serde(tag = "kind", content = "value")]` consistent with mathcore-units                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Required |
 | UA-26 | `parse_unit_expression(s)` parses composite unit strings (`m/s`, `kg·m²/s²`, `W/(m²·K⁴)`) via the grammar in § 3.14, layered on `parse_token`; Unicode middle-dot (`·`) and ASCII asterisk (`*`) are interchangeable multiplication operators; implicit multiplication by whitespace is accepted; Unicode superscript digits (`²³⁴⁵⁶⁷⁸⁹`) are accepted as sugar for integer exponents; a `-` is accepted as the sign of an exponent (`m^-1`); additive operators (`+`, and `-` elsewhere) and transcendental keywords (`log`, `ln`, `exp`, `sin`, `cos`, `tan`) are rejected with `ParseError::InvalidOperator`; unmatched parentheses return `ParseError::UnmatchedParen`; non-integer non-rational exponents return `ParseError::InvalidExponent`; empty or whitespace-only input returns `ParseError::EmptyExpression` | Blocker  |
 | UA-27 | A `UnitExpression` that is not a unit (§ 3.0), such as one with a prefix its unit does not admit, is rejected with an `ExpressionError` by every public function that takes it | Blocker |
+| UA-28 | No input from the caller ends the program: every caller mistake is an error, and scale size and nesting depth are limited (§ 4.6) | Blocker |
 
 ---
 
@@ -1994,6 +2034,11 @@ issue 5 except its point 2:
 
 23. **No one-step expansion in v0.1.0.** The catalog has the composition, no
     library has asked for the function, and adding it later breaks nothing.
+
+24. **Two limits keep a short input from exhausting memory or stack:** 65 536
+    bits for a scale and 128 levels of nesting (§ 4.6). That caller mistakes
+    are errors and never panics is Chris's decision of 2026-12-23; the two
+    numbers are proposed.
 
 ---
 
