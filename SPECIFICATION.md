@@ -1641,6 +1641,7 @@ with § 6.3 collision table. Test uses the same expected output as the
 mathcore-unitalg/
 ├── Cargo.toml
 ├── LICENSE
+├── NOTICE
 ├── README.md
 ├── CLAUDE.md
 ├── SPECIFICATION.md                 # this file
